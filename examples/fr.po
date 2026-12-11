@@ -22,8 +22,8 @@ msgstr ""
 "Plural-Forms: nplurals=2; plural=(n > 1);\n"
 
 # rule: accelerators
-msgid "&Save"
-msgstr "Enregistrer"
+msgid "&Open"
+msgstr "Ouvrir"
 
 # rule: acronyms
 msgid "Open the URL"
@@ -143,6 +143,16 @@ msgstr "Appeler connecter() pour démarrer"
 # rule: html-tags
 msgid "Hello <b>world</b>"
 msgstr "Bonjour <b>monde</i>"
+
+# rule: inconsistent
+msgid "_Close the window"
+msgstr "_Fermer la fenêtre"
+
+msgid "&Close the window"
+msgstr "&Fermer la fenêtre"
+
+msgid "Close the window"
+msgstr "Quitter la fenêtre"
 
 # rule: long
 msgid "a"
@@ -330,8 +340,8 @@ msgstr "Mai"
 
 # rule: spelling-extracted
 #. TRANSLATORS: this is a tyypo
-msgid "This is a typo"
-msgstr "Ceci est une faute"
+msgid "This is a test"
+msgstr "Ceci est un test"
 
 # rule: spelling-id
 msgid "This is a tyypo"

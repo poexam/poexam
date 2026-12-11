@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 use crate::{
     args,
-    checker::Checker,
+    checker::{CheckFileResult, Checker},
     config::Config,
     diagnostic::{Diagnostic, Severity},
     po::{
@@ -18,16 +18,29 @@ use crate::{
     rules::{
         accelerators, acronyms, apostrophes, blank, brackets, caps_start, changed, compendium,
         compilation, double_quotes, double_spaces, double_words, emails, encoding, escapes,
-        force_trans, format_flag, formats, functions, fuzzy, header, html_tags, lang_path, long,
-        markdown, max_length, multiple_capitals, newlines, no_trans, noqa, numbers, obsolete,
-        options, paths, pipes, plural_forms, plurals, previous_msgid, punc, punc_space,
-        reused_translation, short, spelling, tabs, todo_comments, unchanged, unicode_ctrl,
-        unpluralised, untranslated, urls, variables, whitespace, wrapping,
+        force_trans, format_flag, formats, functions, fuzzy, header, html_tags, inconsistent,
+        lang_path, long, markdown, max_length, multiple_capitals, newlines, no_trans, noqa,
+        numbers, obsolete, options, paths, pipes, plural_forms, plurals, previous_msgid, punc,
+        punc_space, reused_translation, short, spelling, tabs, todo_comments, unchanged,
+        unicode_ctrl, unpluralised, untranslated, urls, variables, whitespace, wrapping,
     },
     table::render_table,
 };
 
 pub type Rule = Box<dyn RuleChecker + Send + Sync>;
+
+/// Summary of an entry, kept for the rules comparing the entries of all the
+/// checked files (see [`RuleChecker::uses_files`]): hashes instead of texts,
+/// to keep the memory used low.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntrySummary {
+    /// Hash of the source (context, `msgid` and `msgid_plural`).
+    pub source: u64,
+    /// Hash of the translation (all the `msgstr`).
+    pub translation: u64,
+    /// Line number of the `msgid`, to find the entry again.
+    pub line: u32,
+}
 
 const SPECIAL_RULES: [&str; 4] = ["all", "checks", "default", "spelling"];
 
@@ -53,6 +66,9 @@ pub struct Rules {
     /// filtered out for the other rules (see
     /// [`RuleChecker::checks_all_entries`]).
     pub all_entries: bool,
+    /// At least one enabled rule compares the entries of all the checked
+    /// files (see [`RuleChecker::uses_files`]).
+    pub files: bool,
 }
 
 impl std::fmt::Display for Rule {
@@ -78,6 +94,7 @@ impl Rules {
         });
         let entries = rules.iter().any(|r| r.uses_entries());
         let all_entries = rules.iter().any(|r| r.checks_all_entries());
+        let files = rules.iter().any(|r| r.uses_files());
         Self {
             enabled: rules,
             fuzzy_rule,
@@ -93,6 +110,7 @@ impl Rules {
             comments,
             entries,
             all_entries,
+            files,
         }
     }
 }
@@ -138,6 +156,36 @@ pub trait RuleChecker {
     /// only [`check_entry`](RuleChecker::check_entry) is called.
     fn checks_all_entries(&self) -> bool {
         false
+    }
+
+    /// Whether the rule compares the entries of all the checked files, with
+    /// [`summarize_entry`](RuleChecker::summarize_entry) and
+    /// [`check_files`](RuleChecker::check_files).
+    ///
+    /// Only a summary of each entry is kept in memory (hashes), not the
+    /// entries, so that large trees of PO files can be compared.
+    fn uses_files(&self) -> bool {
+        false
+    }
+
+    /// Return the summary of an entry, kept for
+    /// [`check_files`](RuleChecker::check_files), or `None` to ignore the
+    /// entry, if [`uses_files`](RuleChecker::uses_files) returns `true`.
+    ///
+    /// The entries are the ones checked by the other check methods (filtered
+    /// according to the fuzzy, obsolete and untranslated states), except the
+    /// ones with a `noqa` flag for this rule. The header is not included.
+    fn summarize_entry(&self, _entry: &Entry) -> Option<EntrySummary> {
+        None
+    }
+
+    /// Compare the entries of all the checked files, called once after all
+    /// the files are checked, if [`uses_files`](RuleChecker::uses_files)
+    /// returns `true`, with the files where the rule is enabled.
+    ///
+    /// Return the diagnostics with the index of their file in `files`.
+    fn check_files(&self, _files: &[&CheckFileResult]) -> Vec<(usize, Diagnostic)> {
+        vec![]
     }
 
     /// Check a file for diagnostics.
@@ -210,10 +258,30 @@ pub trait RuleChecker {
             message,
         ))
     }
+
+    /// Create a diagnostic for the rule in a checked file, for the rules
+    /// comparing the entries of all the files (see [`Self::check_files`]).
+    ///
+    /// Returns `None` if the `severity` filter configured for the file excludes
+    /// this severity, like [`Self::new_diag`].
+    fn new_file_diag(
+        &self,
+        file: &CheckFileResult,
+        severity: Severity,
+        message: impl Into<std::borrow::Cow<'static, str>>,
+    ) -> Option<Diagnostic>
+    where
+        Self: Sized,
+    {
+        if !file.config.check.severity_enabled(severity) {
+            return None;
+        }
+        Some(Diagnostic::new(&file.path, self.name(), severity, message))
+    }
 }
 
 /// Get all available rules.
-fn get_all_rules() -> Vec<Rule> {
+pub fn get_all_rules() -> Vec<Rule> {
     vec![
         Box::new(accelerators::AcceleratorsRule {}),
         Box::new(acronyms::AcronymsRule {}),
@@ -237,6 +305,7 @@ fn get_all_rules() -> Vec<Rule> {
         Box::new(fuzzy::FuzzyRule {}),
         Box::new(header::HeaderRule {}),
         Box::new(html_tags::HtmlTagsRule {}),
+        Box::new(inconsistent::InconsistentRule {}),
         Box::new(lang_path::LangPathRule {}),
         Box::new(long::LongRule {}),
         Box::new(markdown::MarkdownRule {}),

@@ -155,6 +155,11 @@ impl CheckConfig {
     pub fn spelling_enabled(&self, language: &str) -> bool {
         self.spelling_langs.is_empty() || self.spelling_langs.iter().any(|s| s == language)
     }
+
+    /// Return `true` if the diagnostics of the given severity are reported.
+    pub fn severity_enabled(&self, severity: Severity) -> bool {
+        self.severity.is_empty() || self.severity.contains(&severity)
+    }
 }
 
 impl Default for CheckConfig {

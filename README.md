@@ -223,6 +223,7 @@ You can enable them on-demand:
 | functions            | Missing/extra/different function names.          |
 | fuzzy                | Fuzzy entry.                                     |
 | html-tags            | Missing/extra/different HTML tags.               |
+| inconsistent         | Same source translated differently in the files. |
 | markdown             | Missing/extra/different Markdown syntax.         |
 | no-trans             | Words that must not be translated.               |
 | noqa                 | Entry has `noqa` comment.                        |
@@ -472,6 +473,15 @@ msgstr "ceci est interdit"   # ok, "forbidden" was translated
 msgstr "ceci est forbidden"  # flagged: source case-form "forbidden" reused verbatim
 msgstr "ceci est Forbidden"  # ok, different case from the source — counts as a variant
 ```
+
+### Inconsistent translations
+
+The non-default rule `inconsistent` reports the sources translated differently in the checked files: in the same file, or in different files of the same language. The translation used the most for a source is the expected one, the entries using another translation are reported (all of them in case of tie).
+
+- **Scope**: all the files given on the command line (or found in the directories) are compared, so give only the files of the same project (e.g. `poexam check --select inconsistent po/ po-plugins/`): different projects may translate the same source differently on purpose.
+- **Language**: the files are compared by the `Language` of their header, which must be the same: `fr` and `fr_FR` are different languages and never compared. If the header has no variant, the one of the file path is used (e.g. `sr@latin` for `po/sr@latin.po` or `po/sr@latin/app.po` with `Language: sr`). Files without `Language` in the header are ignored.
+- **Sources and translations**: they are compared with the context and the plural forms, without the keyboard accelerators (`_Save`, `Sa_ve` and `&Save` are the same as `Save`, and `キャンセル(_C)` the same as `キャンセル`). A `_` inside a word is always seen as an accelerator, so `user_name` is the same as `username`; escaped markers (`&&`, `__`) and HTML entities (`&amp;`) are kept. Sources without words (at least 2 letters in a row, e.g. `%s: %s`, or a single ideograph like `开`), fuzzy entries and untranslated entries are ignored.
+- **Editors**: the language server checks one file at a time, so this rule reports nothing there.
 
 ### Auto-fix
 

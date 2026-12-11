@@ -26,6 +26,7 @@ pub mod functions;
 pub mod fuzzy;
 pub mod header;
 pub mod html_tags;
+pub mod inconsistent;
 pub mod lang_path;
 pub mod long;
 pub mod markdown;

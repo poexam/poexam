@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Add non-default rule "inconsistent" to check for sources translated differently in the checked files (same file or other files of the same language).
+
 ### Fixed
 
 - Fix apostrophes after a decomposed letter (with a combining mark, like `e` + U+0301) ignored by the rule "apostrophes".

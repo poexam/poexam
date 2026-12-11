@@ -28,7 +28,7 @@ use crate::{
         writer::write_with_replacements,
     },
     result::display_result,
-    rules::rule::{Rule, Rules, get_selected_rules},
+    rules::rule::{EntrySummary, Rule, Rules, get_all_rules, get_selected_rules},
 };
 
 #[derive(Default)]
@@ -40,6 +40,11 @@ pub struct CheckFileResult {
     /// How many distinct msgstrs were rewritten when `--fix` ran on this file.
     /// Always 0 when `--fix` was not requested or when nothing needed fixing.
     pub fixes_applied: usize,
+    /// Language of the file (e.g. `pt_BR`).
+    pub language: String,
+    /// Summaries of the entries, by rule comparing the entries of all the
+    /// files (see [`RuleChecker::uses_files`](crate::rules::rule::RuleChecker::uses_files)).
+    pub summaries: BTreeMap<&'static str, Vec<EntrySummary>>,
 }
 
 #[derive(Default)]
@@ -59,6 +64,9 @@ pub struct Checker<'d> {
     /// Used by the `no-trans` rule.
     pub no_trans_words: Option<HashSet<String>>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Summaries of the entries, by rule comparing the entries of all the
+    /// files (see [`RuleChecker::uses_files`](crate::rules::rule::RuleChecker::uses_files)).
+    pub summaries: BTreeMap<&'static str, Vec<EntrySummary>>,
     parser: Parser<'d>,
 }
 
@@ -106,8 +114,7 @@ impl<'d> Checker<'d> {
     /// Return `true` if the diagnostics with this severity are reported
     /// (option `--severity`, all by default).
     pub fn is_severity_enabled(&self, severity: Severity) -> bool {
-        let allowed = &self.config.check.severity;
-        allowed.is_empty() || allowed.contains(&severity)
+        self.config.check.severity_enabled(severity)
     }
 
     /// Return the encoding name.
@@ -310,12 +317,32 @@ impl<'d> Checker<'d> {
                 self.diagnostics
                     .extend(self.check_entry(&entry, rule, rules.untranslated_rule));
             }
+            if rules.files {
+                self.summarize_entry(rules, &entry);
+            }
             if rules.entries {
                 entries.push(entry);
             }
         }
         if rules.entries {
             self.check_all_entries(rules, &entries);
+        }
+        // The summaries are kept until all the files are checked.
+        for summaries in self.summaries.values_mut() {
+            summaries.shrink_to_fit();
+        }
+    }
+
+    /// Keep the summary of the entry for the rules comparing the entries of
+    /// all the files.
+    fn summarize_entry(&mut self, rules: &Rules, entry: &Entry) {
+        for rule in rules.enabled.iter().filter(|r| r.uses_files()) {
+            if self.rule_skipped(entry, rule) {
+                continue;
+            }
+            if let Some(summary) = rule.summarize_entry(entry) {
+                self.summaries.entry(rule.name()).or_default().push(summary);
+            }
         }
     }
 
@@ -479,40 +506,52 @@ fn apply_fixes_to_data(
 /// Rewrite the file on disk with the fixed bytes, then re-run the rules on the
 /// new contents so the returned diagnostics reflect the post-fix state.
 ///
-/// Returns a `CheckFileResult` carrying either the re-check result or a single
-/// `fix-write-error` diagnostic if writing the file fails.
+/// Returns a `CheckFileResult` carrying either the re-check result or, if
+/// writing the file fails, the result of the first check (`original`, the
+/// file being unchanged on disk) with a `fix-write-error` diagnostic.
 fn rewrite_and_recheck(
     path: &PathBuf,
     new_data: &[u8],
     fixes_applied: usize,
-    config: Config,
-    rules: Rules,
-    existing_diagnostics: Vec<Diagnostic>,
+    mut original: CheckFileResult,
 ) -> CheckFileResult {
     if let Err(err) = std::fs::write(path, new_data) {
-        let mut diagnostics = existing_diagnostics;
-        diagnostics.push(Diagnostic::new(
+        original.diagnostics.push(Diagnostic::new(
             path.as_path(),
             "fix-write-error",
             Severity::Error,
             err.to_string(),
         ));
-        return CheckFileResult {
-            path: path.clone(),
-            config,
-            rules,
-            diagnostics,
-            fixes_applied,
-        };
+        original.fixes_applied = fixes_applied;
+        return original;
     }
-    let mut checker = Checker::new(new_data).with_path(path).with_config(config);
-    checker.do_all_checks(&rules);
+    let mut checker = Checker::new(new_data)
+        .with_path(path)
+        .with_config(original.config);
+    checker.do_all_checks(&original.rules);
+    file_result(path, checker, original.rules, fixes_applied)
+}
+
+/// Build the `CheckFileResult` of a checked file.
+fn file_result(
+    path: &Path,
+    checker: Checker,
+    rules: Rules,
+    fixes_applied: usize,
+) -> CheckFileResult {
     CheckFileResult {
-        path: path.clone(),
+        path: PathBuf::from(path),
+        // Needed only by the rules comparing the entries of all the files.
+        language: if rules.files {
+            checker.language().to_string()
+        } else {
+            String::new()
+        },
         config: checker.config,
         rules,
         diagnostics: checker.diagnostics,
         fixes_applied,
+        summaries: checker.summaries,
     }
 }
 
@@ -645,26 +684,16 @@ fn check_file(path: &PathBuf, args: &args::CheckArgs) -> Option<CheckFileResult>
             checker.config.check.width,
             checker.config.check.unsafe_fixes,
         ) {
-            let config = std::mem::take(&mut checker.config);
-            let diagnostics = std::mem::take(&mut checker.diagnostics);
-            drop(checker);
+            let original = file_result(path, checker, rules, 0);
             return Some(rewrite_and_recheck(
                 path,
                 &new_data,
                 fixes_applied,
-                config,
-                rules,
-                diagnostics,
+                original,
             ));
         }
     }
-    Some(CheckFileResult {
-        path: path.clone(),
-        config: checker.config,
-        rules,
-        diagnostics: checker.diagnostics,
-        fixes_applied: 0,
-    })
+    Some(file_result(path, checker, rules, 0))
 }
 
 /// Check and display result for all PO files.
@@ -676,12 +705,40 @@ pub fn run_check(args: &args::CheckArgs) -> i32 {
         return 2;
     }
     let start = std::time::Instant::now();
-    let result: Vec<CheckFileResult> = find_po_files(&args.files)
+    let mut result: Vec<CheckFileResult> = find_po_files(&args.files)
         .par_iter()
         .filter_map(|path| check_file(path, args))
         .collect();
+    if result.iter().any(|file| file.rules.files) {
+        // The files are found in any order: sort them so that the rules
+        // comparing the files report the same diagnostics on each run.
+        result.par_sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        check_all_files(&mut result);
+    }
     let elapsed = start.elapsed();
     display_result(&result, args, &elapsed)
+}
+
+/// Run the rules comparing the entries of all the checked files, each rule
+/// receiving the files where it is enabled, and add their diagnostics to the
+/// files.
+fn check_all_files(result: &mut [CheckFileResult]) {
+    for rule in get_all_rules().into_iter().filter(|r| r.uses_files()) {
+        let indexes: Vec<usize> = result
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.rules.enabled.iter().any(|r| r.name() == rule.name()))
+            .map(|(idx, _)| idx)
+            .collect();
+        if indexes.is_empty() {
+            continue;
+        }
+        let files: Vec<&CheckFileResult> = indexes.iter().map(|idx| &result[*idx]).collect();
+        let diags = rule.check_files(&files);
+        for (idx, diag) in diags {
+            result[indexes[idx]].diagnostics.push(diag);
+        }
+    }
 }
 
 /// Check in-memory PO `data` and return the diagnostics found, without reading
@@ -696,7 +753,7 @@ pub fn run_check(args: &args::CheckArgs) -> i32 {
 /// A rule-selection error (an unknown rule in the configuration) is surfaced as
 /// a single `rules-error` diagnostic, so the caller always receives a list.
 pub fn check_bytes(data: &[u8], path: &Path, config: Config) -> Vec<Diagnostic> {
-    let rules = match get_selected_rules(&config) {
+    let mut rules = match get_selected_rules(&config) {
         Ok(rules) => rules,
         Err(err) => {
             return vec![Diagnostic::new(
@@ -707,6 +764,9 @@ pub fn check_bytes(data: &[u8], path: &Path, config: Config) -> Vec<Diagnostic> 
             )];
         }
     };
+    // A single buffer is checked: the entries are not compared with other
+    // files, so they are not summarized.
+    rules.files = false;
     let mut checker = Checker::new(data).with_path(path).with_config(config);
     checker.do_all_checks(&rules);
     checker.diagnostics
@@ -718,6 +778,29 @@ mod tests {
 
     fn tmp_dir(label: &str) -> tempfile::TempDir {
         tempfile::TempDir::with_prefix(format!("poexam-checker-{label}-")).expect("create temp dir")
+    }
+
+    #[test]
+    fn test_rewrite_and_recheck_write_error_keeps_first_check() {
+        let dir = tmp_dir("write-error");
+        let path = dir.path().join("missing-dir").join("fr.po");
+        let summary = EntrySummary {
+            source: 1,
+            translation: 2,
+            line: 4,
+        };
+        let original = CheckFileResult {
+            path: path.clone(),
+            language: "fr".to_string(),
+            summaries: BTreeMap::from([("inconsistent", vec![summary])]),
+            ..Default::default()
+        };
+        let result = rewrite_and_recheck(&path, b"", 3, original);
+        assert_eq!(result.fixes_applied, 3);
+        assert_eq!(result.language, "fr");
+        assert_eq!(result.summaries["inconsistent"], vec![summary]);
+        assert_eq!(result.diagnostics.len(), 1);
+        assert_eq!(result.diagnostics[0].rule, "fix-write-error");
     }
 
     fn default_check_args() -> args::CheckArgs {
