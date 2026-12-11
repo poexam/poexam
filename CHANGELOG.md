@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/),
 
 ### Fixed
 
+- Fix files checked several times when found through several paths (e.g. `po` and `po/fr.po`, or a relative and an absolute path), in commands `check` and `stats`.
 - Fix apostrophes after a decomposed letter (with a combining mark, like `e` + U+0301) ignored by the rule "apostrophes".
 - Fix quotes next to halfwidth katakana/Hangul and CJK ideographs of the extension planes reported as apostrophes by the rule "apostrophes".
 
