@@ -31,6 +31,9 @@ use crate::{
     rules::rule::{EntrySummary, Rule, Rules, get_all_rules, get_selected_rules},
 };
 
+/// Name of the diagnostic reported when the fixed file can not be written.
+pub const FIX_WRITE_ERROR: &str = "fix-write-error";
+
 #[derive(Default)]
 pub struct CheckFileResult {
     pub path: PathBuf,
@@ -508,7 +511,8 @@ fn apply_fixes_to_data(
 ///
 /// Returns a `CheckFileResult` carrying either the re-check result or, if
 /// writing the file fails, the result of the first check (`original`, the
-/// file being unchanged on disk) with a `fix-write-error` diagnostic.
+/// file being unchanged on disk, so no problem is fixed) with a
+/// `fix-write-error` diagnostic.
 fn rewrite_and_recheck(
     path: &PathBuf,
     new_data: &[u8],
@@ -518,11 +522,10 @@ fn rewrite_and_recheck(
     if let Err(err) = std::fs::write(path, new_data) {
         original.diagnostics.push(Diagnostic::new(
             path.as_path(),
-            "fix-write-error",
+            FIX_WRITE_ERROR,
             Severity::Error,
             err.to_string(),
         ));
-        original.fixes_applied = fixes_applied;
         return original;
     }
     let mut checker = Checker::new(new_data)
@@ -796,11 +799,11 @@ mod tests {
             ..Default::default()
         };
         let result = rewrite_and_recheck(&path, b"", 3, original);
-        assert_eq!(result.fixes_applied, 3);
+        assert_eq!(result.fixes_applied, 0);
         assert_eq!(result.language, "fr");
         assert_eq!(result.summaries["inconsistent"], vec![summary]);
         assert_eq!(result.diagnostics.len(), 1);
-        assert_eq!(result.diagnostics[0].rule, "fix-write-error");
+        assert_eq!(result.diagnostics[0].rule, FIX_WRITE_ERROR);
     }
 
     fn default_check_args() -> args::CheckArgs {

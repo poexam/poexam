@@ -13,7 +13,10 @@ use std::{
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::sarif;
 use crate::{args, rules::rule::Rules};
-use crate::{checker::CheckFileResult, config::Config};
+use crate::{
+    checker::{CheckFileResult, FIX_WRITE_ERROR},
+    config::Config,
+};
 
 /// Display the settings used to check a file.
 fn display_settings(path: &Path, config: &Config, rules: &Rules) {
@@ -35,18 +38,40 @@ fn display_settings(path: &Path, config: &Config, rules: &Rules) {
     );
 }
 
+/// Why a problem remains after `--fix`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Remaining {
+    /// No fix (or a fix dropped on a conflict).
+    NoFix,
+    /// Unsafe fix, skipped because unsafe fixes are off for the file.
+    UnsafeFix,
+    /// Fix not applied because the fixed file could not be written.
+    NotWritten,
+    /// The fixed file could not be written (`fix-write-error`): not a problem
+    /// of the file, it is not counted.
+    WriteError,
+}
+
+/// Return the reason why each problem of a file remains after `--fix`.
+fn remaining(file: &CheckFileResult) -> impl Iterator<Item = (&Diagnostic, Remaining)> {
+    let unsafe_fixes = file.config.check.unsafe_fixes;
+    let not_written = file.diagnostics.iter().any(|d| d.rule == FIX_WRITE_ERROR);
+    file.diagnostics.iter().map(move |diag| {
+        let reason = match &diag.fix {
+            _ if diag.rule == FIX_WRITE_ERROR => Remaining::WriteError,
+            Some(fix) if !fix.safe && !unsafe_fixes => Remaining::UnsafeFix,
+            Some(_) if not_written => Remaining::NotWritten,
+            _ => Remaining::NoFix,
+        };
+        (diag, reason)
+    })
+}
+
 /// Display diagnostics in human format.
 fn display_diagnostics_human(result: &[CheckFileResult], args: &args::CheckArgs) {
-    // Pair each diagnostic with its file's effective `unsafe_fixes` setting so
-    // the per-diagnostic note can tell whether a skipped fix was unsafe.
-    let mut diags: Vec<(&Diagnostic, bool)> = result
-        .iter()
-        .flat_map(|f| {
-            f.diagnostics
-                .iter()
-                .map(move |d| (d, f.config.check.unsafe_fixes))
-        })
-        .collect();
+    // Pair each diagnostic with the reason why it remains after `--fix`, for
+    // the per-diagnostic note.
+    let mut diags: Vec<(&Diagnostic, Remaining)> = result.iter().flat_map(remaining).collect();
     // Use `sort_by_cached_key`: build the sort key once per element instead of
     // once per comparison (the latter would re-allocate a `Vec<usize>` of line
     // numbers `O(N log N)` times during the sort).
@@ -89,7 +114,7 @@ fn display_diagnostics_human(result: &[CheckFileResult], args: &args::CheckArgs)
             });
         }
     }
-    for (diag, file_unsafe_fixes) in diags {
+    for (diag, reason) in diags {
         // `Diagnostic`'s Display impl already ends each diagnostic with a
         // newline-terminated `|` bar, so use `print!` here to keep the optional
         // "Note: no fix available." line attached to that bar without an empty
@@ -97,10 +122,15 @@ fn display_diagnostics_human(result: &[CheckFileResult], args: &args::CheckArgs)
         // separator before the next diagnostic.
         print!("{diag}");
         if args.fix {
-            if diag.fix.as_ref().is_some_and(|f| !f.safe) && !file_unsafe_fixes {
-                println!("Note: unsafe fix available, use --unsafe-fixes to apply it.");
-            } else {
-                println!("Note: no fix available.");
+            match reason {
+                Remaining::NoFix => println!("Note: no fix available."),
+                Remaining::UnsafeFix => {
+                    println!("Note: unsafe fix available, use --unsafe-fixes to apply it.");
+                }
+                Remaining::NotWritten => {
+                    println!("Note: fix not applied, the file could not be written.");
+                }
+                Remaining::WriteError => {}
             }
         }
         println!();
@@ -171,45 +201,45 @@ fn display_misspelled_words(result: &[CheckFileResult], _args: &args::CheckArgs)
 
 /// Display the summary of the fixes applied and the remaining problems.
 ///
-/// Remaining problems are split between those with no fix at all and those whose
-/// only fix is unsafe and was skipped because `--unsafe-fixes` was not given.
+/// Remaining problems are split between those with no fix at all, those whose
+/// only fix is unsafe and was skipped because `--unsafe-fixes` was not given,
+/// and those whose fix was not applied because the file could not be written.
 fn display_fix_summary(result: &[CheckFileResult], elapsed: &Duration) {
     let fixes_applied: usize = result.iter().map(|f| f.fixes_applied).sum();
-    let mut remaining_no_fix = 0;
-    let mut remaining_unsafe = 0;
-    for file in result {
-        for diag in &file.diagnostics {
-            // A diagnostic still carrying an unsafe fix was skipped only because
-            // unsafe fixes are off for this file; everything else (no fix, or a
-            // fix dropped on a conflict) has no further fix to offer.
-            if diag.fix.as_ref().is_some_and(|f| !f.safe) && !file.config.check.unsafe_fixes {
-                remaining_unsafe += 1;
-            } else {
-                remaining_no_fix += 1;
-            }
+    let (mut no_fix, mut unsafe_fix, mut not_written) = (0, 0, 0);
+    for (_, reason) in result.iter().flat_map(remaining) {
+        match reason {
+            Remaining::NoFix => no_fix += 1,
+            Remaining::UnsafeFix => unsafe_fix += 1,
+            Remaining::NotWritten => not_written += 1,
+            Remaining::WriteError => {}
         }
     }
-    let remaining = remaining_no_fix + remaining_unsafe;
+    let remaining = no_fix + unsafe_fix + not_written;
     if fixes_applied == 0 && remaining == 0 {
         println!("No problems found, nothing to fix! [{elapsed:?}]");
-    } else if remaining == 0 {
-        println!("{fixes_applied} problems fixed, all fixed! [{elapsed:?}]");
-    } else if remaining_unsafe == 0 {
-        println!(
-            "{fixes_applied} problems fixed, {remaining} remaining (no fix available) [{elapsed:?}]"
-        );
-    } else if remaining_no_fix == 0 {
-        println!(
-            "{fixes_applied} problems fixed, {remaining} remaining \
-             (unsafe fix available, use --unsafe-fixes) [{elapsed:?}]"
-        );
-    } else {
-        println!(
-            "{fixes_applied} problems fixed, {remaining} remaining \
-             ({remaining_no_fix} with no fix, {remaining_unsafe} with an unsafe fix: use --unsafe-fixes) \
-             [{elapsed:?}]"
-        );
+        return;
     }
+    if remaining == 0 {
+        println!("{fixes_applied} problems fixed, all fixed! [{elapsed:?}]");
+        return;
+    }
+    let details = match (no_fix, unsafe_fix, not_written) {
+        (_, 0, 0) => "no fix available".to_string(),
+        (0, _, 0) => "unsafe fix available, use --unsafe-fixes".to_string(),
+        (0, 0, _) => "fix not applied, file not written".to_string(),
+        _ => [
+            (no_fix, "with no fix"),
+            (unsafe_fix, "with an unsafe fix: use --unsafe-fixes"),
+            (not_written, "with a fix not applied: file not written"),
+        ]
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, label)| format!("{count} {label}"))
+        .collect::<Vec<_>>()
+        .join(", "),
+    };
+    println!("{fixes_applied} problems fixed, {remaining} remaining ({details}) [{elapsed:?}]");
 }
 
 /// Display the result of the checks and return the appropriate exit code.
@@ -329,6 +359,46 @@ pub fn display_result(
 mod tests {
     use super::*;
     use crate::diagnostic::Diagnostic;
+
+    #[test]
+    fn test_remaining_reasons() {
+        let fix = |safe| crate::fix::Fix {
+            target: crate::fix::FixTarget::Entry {
+                file_byte_range: 0..0,
+            },
+            edits: vec![],
+            safe,
+        };
+        let diag = |rule| Diagnostic::new(Path::new("fr.po"), rule, Severity::Info, "msg");
+        let mut file = CheckFileResult {
+            diagnostics: vec![
+                diag("blank"),
+                diag("whitespace-end").with_fix(fix(true)),
+                diag("urls").with_fix(fix(false)),
+            ],
+            ..Default::default()
+        };
+        let reasons = |file: &CheckFileResult| -> Vec<Remaining> {
+            remaining(file).map(|(_, reason)| reason).collect()
+        };
+        assert_eq!(
+            reasons(&file),
+            [Remaining::NoFix, Remaining::NoFix, Remaining::UnsafeFix]
+        );
+        // The fixed file could not be written: the fixes were not applied.
+        file.diagnostics.push(diag(FIX_WRITE_ERROR));
+        assert_eq!(
+            reasons(&file),
+            [
+                Remaining::NoFix,
+                Remaining::NotWritten,
+                Remaining::UnsafeFix,
+                Remaining::WriteError
+            ]
+        );
+        file.config.check.unsafe_fixes = true;
+        assert_eq!(reasons(&file)[2], Remaining::NotWritten);
+    }
 
     fn default_check_args() -> args::CheckArgs {
         args::CheckArgs {
