@@ -604,9 +604,10 @@ mod tests {
                     .unwrap()
                     .to_string_lossy()
                     .into_owned();
-                let message = diag
-                    .message
-                    .replace(&format!("{}/", dir.path().display()), "");
+                let message = diag.message.replace(
+                    &format!("{}{}", dir.path().display(), std::path::MAIN_SEPARATOR),
+                    "",
+                );
                 (name, message)
             })
             .collect();
